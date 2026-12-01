@@ -90,7 +90,13 @@ condition_labels <- c(
   baseline_majority      = "Majority class (oracle)",
   baseline_windowed      = "Context-free sliding window",
   baseline_linucb        = "LinUCB",
-  baseline_linucb_window = "Sliding-window LinUCB"
+  baseline_linucb_window = "Sliding-window LinUCB",
+  # Forgetting variants (run with run_experiments.py --forgetting)
+  `fg_exp3_0.50`     = "EXP3 discounting (0.5)",
+  fg_net_2000        = "Network window 2,000",
+  fg_net_5000        = "Network window 5,000",
+  fg_net_2000_soft   = "Network window 2,000 (soft reset)",
+  fg_both_2000       = "Window 2,000 + EXP3 discounting"
 )
 
 # Plot groups -----------------------------------------------------------------
@@ -98,8 +104,8 @@ condition_labels <- c(
 # gamma = 0.005 and gamma_model = 0.10.
 
 # Conditions compared with the baselines in the paper (shown only if they exist)
-baseline_group <- c("sigmoid_default", "tanh_gm_0.01", "baseline_linucb", "baseline_linucb_window",
-                    "baseline_windowed", "baseline_random", "baseline_majority")
+baseline_group <- c("sigmoid_default", "tanh_gm_0.01", "fg_net_2000", "fg_net_5000",
+                    "baseline_windowed", "baseline_linucb_window", "baseline_random", "baseline_majority")
 
 groups <- list(
   "Activation functions"      = c("sigmoid_default", "relu", "tanh", "leaky_relu"),
@@ -408,6 +414,49 @@ paired %>%
   kable()
 ```
 
+## Paired differences of the forgetting variants
+
+Each forgetting variant is compared with tanh with gamma_model = 0.01 (the variant it is built on) using the same seed.
+This chunk produces output only if forgetting runs exist (`run_experiments.py --forgetting`).
+
+```{r}
+#| label: paired-forgetting
+
+ref_fg <- per_run %>%
+  filter(condition == "tanh_gm_0.01") %>%
+  select(seed, ref_rate = recovery_rate, ref_reward = mean_rolling_reward,
+         ref_regret = final_cumulative_regret)
+
+paired_fg <- per_run %>%
+  filter(grepl("^fg_", condition)) %>%
+  left_join(ref_fg, by = "seed") %>%
+  mutate(
+    diff_rate   = recovery_rate - ref_rate,
+    diff_reward = mean_rolling_reward - ref_reward,
+    diff_regret = final_cumulative_regret - ref_regret
+  ) %>%
+  group_by(condition) %>%
+  summarise(
+    across(c(diff_rate, diff_reward, diff_regret),
+           list(mean = ~ mean(.x), ci95 = ci95), .names = "{.col}__{.fn}"),
+    .groups = "drop"
+  ) %>%
+  mutate(condition = cond_label(condition)) %>%
+  arrange(condition)
+
+if (nrow(paired_fg) > 0) {
+  write_csv(paired_fg, file.path(OUT_DIR, "paired_forgetting_vs_tanh_gm.csv"))
+  paired_fg %>%
+    transmute(
+      Condition = condition,
+      `Recovery rate` = sprintf("%+.2f ± %.2f", diff_rate__mean, diff_rate__ci95),
+      `Mean rolling reward` = sprintf("%+.3f ± %.3f", diff_reward__mean, diff_reward__ci95),
+      `Cumulative regret` = sprintf("%+.0f ± %.0f", diff_regret__mean, diff_regret__ci95)
+    ) %>%
+    kable()
+}
+```
+
 ## Rolling reward by experiment
 
 Each line is the mean rolling reward across seeds for one condition. Shaded
@@ -499,14 +548,14 @@ for (group_name in names(groups)) {
       panel.grid.minor = element_blank(),
       plot.title = element_text(face = "bold")
     ) +
-    guides(fill = "none", color = guide_legend(nrow = 2))
+    guides(fill = "none", color = guide_legend(ncol = 2))
   print(p)
 
-  # Save a title-free version for the paper (7 x 2.9 inches).
+  # Save a title-free version for the paper (3.4 x 3.0 inches, one column).
   save_fig(
     p + labs(title = NULL, subtitle = NULL) + theme_paper(),
     group_files[[group_name]],
-    width = 7, height = 2.9
+    width = 3.4, height = 3.0   # single-column width in the paper
   )
 }
 ```
