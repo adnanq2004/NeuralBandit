@@ -1,5 +1,6 @@
 from neuralbandit3_original import *
 from datasets import load_dataset, DATASETS
+from collections import deque
 
 
 def drifted_label(label, step, drift_every, num_actions):
@@ -90,6 +91,45 @@ def initialize_networks(input_size, num_actions, configs, activation):
 
     return networks, optimizers
 
+def discount_exp3_weights(exp3_weights, forgetting_rate):
+    # Move EXP3 weights toward their neutral value of 1.
+    # A larger forgetting_rate removes more historical preference.
+    exp3_weights[:] = (
+        1.0
+        + (1.0 - forgetting_rate) * (exp3_weights - 1.0)
+    )
+
+def retrain_action_networks(action, buffer, networks, optimizers, configs, input_size,
+                            activation, max_importance_weight, blend, epochs, rng):
+    # Network-side forgetting for one action.
+    #
+    # Step 1: move every network of this action toward a freshly initialized one.
+    #   blend = 1.0 rebuilds the networks from scratch (all old knowledge is dropped);
+    #   blend = 0.5 keeps half of the old weights (a soft reset).
+    #   The weights are changed in place, so the existing SGD optimizers stay valid.
+    # Step 2: train the networks on the recent interactions in the buffer
+    #   (importance-weighted exactly like the online updates).
+    for m, config in enumerate(configs):
+        fresh = create_network(input_size, config["hidden"], activation)
+        net = networks[m][action]
+        with torch.no_grad():
+            for param, fresh_param in zip(net.parameters(), fresh.parameters()):
+                param.mul_(1.0 - blend).add_(fresh_param, alpha=blend)
+
+    samples = list(buffer)
+    for _ in range(epochs):
+        for index in rng.permutation(len(samples)):
+            _, context, reward, probability = samples[index]
+            update_selected_action_networks(
+                networks=networks,
+                optimizers=optimizers,
+                action=action,
+                context=context,
+                reward=reward,
+                action_probability=probability,
+                max_importance_weight=max_importance_weight
+            )
+
 def run(args):
     # Main experiment procedure: prepare data, initialize the algorithm,
     # then repeat the contextual-bandit decision/update cycle.
@@ -111,6 +151,11 @@ def run(args):
 
     # Set up K separate EXP3 selectors: one model selector for each action.
     exp3_weights = initialize_exp3(K, M)
+    # Network forgetting (optional): one buffer per action with the interactions of the
+    # last --network-window STEPS (a time window, like the sliding-window baselines).
+    network_buffers = [deque() for _ in range(K)]
+    rng_retrain = np.random.default_rng(args.seed + 2)
+
     rng = np.random.default_rng(args.seed)
     # Order in which rows are replayed. By default the same shuffled order repeats when the
     # run is longer than the dataset; --reshuffle draws a new order for every pass.
@@ -219,8 +264,41 @@ def run(args):
                 action_probability=action_probability,
                 max_importance_weight=args.max_importance_weight
             )
+            
+            # Network forgetting (if enabled): remember the interaction of the played action,
+            # and every --network-retrain-every steps rebuild each action's networks from the
+            # interactions inside the window.
+            if args.network_window > 0:
+                network_buffers[action].append((
+                    iteration,
+                    context.copy(),
+                    reward,
+                    action_probability
+                ))
 
-                        # Only the selected action's EXP3 selector receives feedback,
+                if iteration % args.network_retrain_every == 0:
+                    for k in range(K):
+                        buffer = network_buffers[k]
+                        # drop interactions that left the window
+                        while buffer and buffer[0][0] <= iteration - args.network_window:
+                            buffer.popleft()
+                        # actions with too little recent data keep their current networks
+                        if len(buffer) >= args.network_min_samples:
+                            retrain_action_networks(
+                                action=k,
+                                buffer=buffer,
+                                networks=networks,
+                                optimizers=optimizers,
+                                configs=configs,
+                                input_size=n_features,
+                                activation=args.activation,
+                                max_importance_weight=args.max_importance_weight,
+                                blend=args.network_blend,
+                                epochs=args.network_retrain_epochs,
+                                rng=rng_retrain
+                            )
+
+            # Only the selected action's EXP3 selector receives feedback,
             # because rewards for all other actions remain unknown.
             # The chosen model is the configuration that supplied the score
             # for the action that was actually selected.
@@ -232,6 +310,14 @@ def run(args):
                 reward,
                 args.gamma_model,
             )
+            if (
+                args.exp3_forgetting > 0
+                and iteration % args.exp3_forget_every == 0
+            ):
+                discount_exp3_weights(
+                    exp3_weights,
+                    args.exp3_forgetting
+                )
 
             # Track total reward and total mistakes. Since reward is binary,
             # each incorrect choice adds one to cumulative_mistakes.
@@ -318,6 +404,48 @@ def parse_args():
         choices=["covertype"] + list(DATASETS),
         default="covertype"
     )
+    parser.add_argument(
+        "--exp3-forgetting",
+        type=float,
+        default=0.0,
+        help="EXP3 forgetting rate; 0 disables forgetting"
+    )
+    parser.add_argument(
+        "--exp3-forget-every",
+        type=int,
+        default=1000,
+        help="Apply EXP3 forgetting every this many steps"
+    )
+    parser.add_argument(
+        "--network-window",
+        type=int,
+        default=0,
+        help="Window length in STEPS for network forgetting; 0 disables network forgetting"
+    )
+    parser.add_argument(
+        "--network-retrain-every",
+        type=int,
+        default=1000,
+        help="Rebuild the networks every this many steps (only with --network-window)"
+    )
+    parser.add_argument(
+        "--network-blend",
+        type=float,
+        default=1.0,
+        help="1.0 rebuilds the networks from scratch, smaller values keep part of the old weights"
+    )
+    parser.add_argument(
+        "--network-retrain-epochs",
+        type=int,
+        default=3,
+        help="Passes over the window when the networks are rebuilt"
+    )
+    parser.add_argument(
+        "--network-min-samples",
+        type=int,
+        default=30,
+        help="An action is only rebuilt if it has at least this many interactions in the window"
+    )
     # Reshuffle the rows on every pass through the data (useful when --steps exceeds the
     # number of rows, e.g. letter has 20,000 rows).
     parser.add_argument("--reshuffle", action="store_true")
@@ -331,6 +459,18 @@ def parse_args():
         parser.error("--gamma-model must be between 0 and 0.5")
     if args.drift_every < 0 or args.max_importance_weight <= 0:
         parser.error("--drift-every must be nonnegative and importance cap positive")
+    if not 0 <= args.exp3_forgetting <= 1:
+        parser.error("--exp3-forgetting must be between 0 and 1")
+    if args.exp3_forget_every <= 0:
+        parser.error("--exp3-forget-every must be positive")
+    if args.network_window < 0:
+        parser.error("--network-window must be nonnegative")
+    if args.network_retrain_every <= 0:
+        parser.error("--network-retrain-every must be positive")
+    if not 0 < args.network_blend <= 1:
+        parser.error("--network-blend must be in (0, 1]")
+    if args.network_retrain_epochs <= 0 or args.network_min_samples <= 0:
+        parser.error("--network-retrain-epochs and --network-min-samples must be positive")
     return args
 
 

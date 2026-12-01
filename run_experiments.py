@@ -1,10 +1,15 @@
 """Run NeuralBandit experiments for several datasets and seeds, in parallel.
 
 Usage (from the folder containing neuralbandit3_improvingactivation.py and datasets.py):
-    python run_experiments.py                    # every dataset listed in DATASETS_TO_RUN
-    python run_experiments.py letter mnist       # only these datasets
+    python run_experiments.py                    # the 14 NeuralBandit conditions, all datasets
+    python run_experiments.py mnist shuttle      # only these datasets
+    python run_experiments.py --stationary       # control runs WITHOUT concept drift
+    python run_experiments.py --baselines        # random, majority-class, windowed and LinUCB baselines
+    python run_experiments.py --forgetting       # NeuralBandit with forgetting mechanisms
+    python run_experiments.py --forgetting mnist # forgetting runs for one dataset
 
-Each run writes results/<dataset>/<condition>_seed<seed>.csv. Finished runs are skipped,
+Each run writes results/<dataset>/<condition>_seed<seed>.csv (control runs without drift
+are written to results_stationary/<dataset>/ instead). Finished runs are skipped,
 so you can stop and restart the script safely.
 """
 import os
@@ -16,8 +21,8 @@ from pathlib import Path
 SCRIPT = "neuralbandit3_improvingactivation.py"
 STEPS = 100_000
 DRIFT_EVERY = 5_000
-SEEDS = [123, 124, 125, 126, 127]   # 123 = the seed of your earlier single runs
-MODELS = "small"                    # must match the grid used in your earlier runs
+SEEDS = [123, 124, 125, 126, 127]
+MODELS = "small"
 WORKERS = max(1, (os.cpu_count() or 2) // 2)
 OUT = Path("results")
 
@@ -34,28 +39,52 @@ FULL_CONDITIONS = [
     ("gm_0.05",         "sigmoid",    0.005, 0.05),
     ("gm_0.20",         "sigmoid",    0.005, 0.20),
     ("gm_0.30",         "sigmoid",    0.005, 0.30),
-    ("tanh_gm_0.30",    "tanh",       0.005, 0.30),
-    ("leaky_gm_0.30",   "leaky_relu", 0.005, 0.30),
+    ("relu_gm_0.01",    "relu",       0.005, 0.01),
+    ("tanh_gm_0.01",    "tanh",       0.005, 0.01),
+    ("leaky_gm_0.01",   "leaky_relu", 0.005, 0.01),
 ]
-# On the new datasets only the key comparison is repeated: it tests whether the activation
-# effect (and the best combination) carries over, at a fraction of the cost.
-KEY_CONDITIONS = [c for c in FULL_CONDITIONS
-                  if c[0] in ("sigmoid_default", "relu", "tanh", "leaky_relu", "tanh_gm_0.30")]
 
-# dataset -> conditions to run. "covertype" is the dataset you already ran.
-DATASETS_TO_RUN = {
-    "covertype": FULL_CONDITIONS,
-    "mnist":     KEY_CONDITIONS,
-    "letter":    KEY_CONDITIONS,
-    "shuttle":   KEY_CONDITIONS,
-}
-# Datasets with fewer rows than STEPS replay their rows; add "--reshuffle" for those
-# (letter has 20,000 rows, so a 100,000-step run makes 5 passes).
-RESHUFFLE = {"letter"}
+# Forgetting mechanisms, added to the best variant found so far (tanh, gamma_model = 0.01).
+# The reference without forgetting is the existing condition "tanh_gm_0.01" (same seeds).
+# (condition name, extra command-line arguments)
+FORGETTING_CONDITIONS = [
+    # EXP3-side forgetting only: every 1,000 steps the selector weights move halfway back to 1
+    ("fg_exp3_0.50",     ["--exp3-forgetting", "0.5", "--exp3-forget-every", "1000"]),
+    # network-side forgetting only: every 1,000 steps each action's networks are rebuilt from
+    # the interactions of the last 2,000 (or 5,000) steps
+    ("fg_net_2000",      ["--network-window", "2000", "--network-retrain-every", "1000"]),
+    ("fg_net_5000",      ["--network-window", "5000", "--network-retrain-every", "1000"]),
+    # soft reset: keep half of the old weights when rebuilding
+    ("fg_net_2000_soft", ["--network-window", "2000", "--network-retrain-every", "1000",
+                          "--network-blend", "0.5"]),
+    # both mechanisms
+    ("fg_both_2000",     ["--network-window", "2000", "--network-retrain-every", "1000",
+                          "--exp3-forgetting", "0.5", "--exp3-forget-every", "1000"]),
+]
+FORGETTING_BASE = ("tanh", 0.005, 0.01)   # activation, gamma, gamma_model
+
+# Control runs without drift: a few key conditions are enough to show how well the model
+# can learn each dataset when nothing changes.
+STATIONARY_CONDITIONS = [c for c in FULL_CONDITIONS
+                         if c[0] in ("sigmoid_default", "relu", "tanh", "leaky_relu", "tanh_gm_0.01")]
+
+# Baselines (run by baselines.py): (condition name, algorithm)
+BASELINES = [
+    ("baseline_random",        "random"),
+    ("baseline_majority",      "majority_oracle"),
+    ("baseline_windowed",      "windowed_greedy"),
+    ("baseline_linucb",        "linucb"),
+    ("baseline_linucb_window", "linucb_window"),
+]
+
+DATASETS = ["covertype", "mnist", "shuttle"]
+# Datasets with fewer rows than STEPS replay their rows; --reshuffle was not used in the reported runs.
+RESHUFFLE = set()
 
 
 def run_one(job):
-    dataset, name, activation, gamma, gamma_model, seed = job
+    """job = (dataset, name, activation, gamma, gamma_model, extra_args, seed)"""
+    dataset, name, activation, gamma, gamma_model, extra_args, seed = job
     folder = OUT / dataset
     folder.mkdir(parents=True, exist_ok=True)
     output = folder / f"{name}_seed{seed}.csv"
@@ -73,7 +102,7 @@ def run_one(job):
         "--gamma-model", str(gamma_model),
         "--seed", str(seed),
         "--output", str(tmp),
-    ]
+    ] + list(extra_args)
     if dataset in RESHUFFLE:
         cmd.append("--reshuffle")
     # One CPU thread per run so parallel runs do not fight each other.
@@ -85,16 +114,58 @@ def run_one(job):
     return f"done  {dataset}/{output.name}"
 
 
-if __name__ == "__main__":
-    wanted = sys.argv[1:] or list(DATASETS_TO_RUN)
-    unknown = [d for d in wanted if d not in DATASETS_TO_RUN]
-    if unknown:
-        sys.exit(f"Unknown dataset(s): {unknown}. Choose from {list(DATASETS_TO_RUN)}")
-    jobs = [(d, n, a, g, gm, s)
-            for d in wanted
-            for (n, a, g, gm) in DATASETS_TO_RUN[d]
-            for s in SEEDS]
-    print(f"{len(jobs)} runs, {WORKERS} in parallel")
+def run_baseline(job):
+    dataset, name, algo, seed = job
+    folder = OUT / dataset
+    folder.mkdir(parents=True, exist_ok=True)
+    output = folder / f"{name}_seed{seed}.csv"
+    if output.exists():
+        return f"skip  {dataset}/{output.name}"
+    tmp = output.with_suffix(".partial")
+    cmd = [
+        sys.executable, "baselines.py",
+        "--dataset", dataset,
+        "--algo", algo,
+        "--steps", str(STEPS),
+        "--drift-every", str(DRIFT_EVERY),
+        "--seed", str(seed),
+        "--output", str(tmp),
+    ]
+    env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    if result.returncode != 0:
+        return f"FAIL  {dataset}/{output.name}\n{result.stderr[-500:]}"
+    tmp.rename(output)
+    return f"done  {dataset}/{output.name}"
+
+
+def execute(function, jobs, note=""):
+    print(f"{len(jobs)} runs, {WORKERS} in parallel{note}")
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        for message in pool.map(run_one, jobs):
+        for message in pool.map(function, jobs):
             print(message, flush=True)
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    flags = {"--stationary", "--baselines", "--forgetting"}
+    wanted = [a for a in args if a not in flags] or DATASETS
+    unknown = [d for d in wanted if d not in DATASETS]
+    if unknown:
+        sys.exit(f"Unknown dataset(s): {unknown}. Choose from {DATASETS}")
+
+    if "--baselines" in args:
+        execute(run_baseline, [(d, n, a, s) for d in wanted for (n, a) in BASELINES for s in SEEDS])
+    elif "--forgetting" in args:
+        act, gamma, gamma_model = FORGETTING_BASE
+        execute(run_one, [(d, n, act, gamma, gamma_model, extra, s)
+                          for d in wanted for (n, extra) in FORGETTING_CONDITIONS for s in SEEDS])
+    elif "--stationary" in args:
+        OUT = Path("results_stationary")   # run_one reads these module-level settings
+        DRIFT_EVERY = 0                     # 0 = no concept drift
+        execute(run_one, [(d, n, a, g, gm, [], s)
+                          for d in wanted for (n, a, g, gm) in STATIONARY_CONDITIONS for s in SEEDS],
+                " (no drift)")
+    else:
+        execute(run_one, [(d, n, a, g, gm, [], s)
+                          for d in wanted for (n, a, g, gm) in FULL_CONDITIONS for s in SEEDS])
