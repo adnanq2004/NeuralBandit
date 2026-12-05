@@ -32,7 +32,9 @@ INFO = {
 
 def window_reward(csv_path, last_step):
     df = pd.read_csv(csv_path)
-    window = df[(df["step"] > WINDOW_START) & (df["step"] <= last_step)]
+    last_step = min(last_step, df["step"].max())
+    start = min(WINDOW_START, 0.2 * df["step"].max())   # skip the first 20% (learning phase)
+    window = df[(df["step"] > start) & (df["step"] <= last_step)]
     return window["rolling_reward"].mean()
 
 
