@@ -88,4 +88,4 @@ Mean rolling reward over 100,000 steps, 5 seeds (random action: 0.144 / 0.099 / 
 * The baselines were not tuned, and their 2,000-step window is shorter than the drift cycle, which favors them.
 * MNIST and Shuttle have fewer rows than steps, so their data repeat after the first pass.
 * The forgetting variants are implemented but not evaluated.
-* TODO: add the Python and R versions used, and a license.
+* Experiments were conducted using Python 3.13.9 and R 4.6.1.
